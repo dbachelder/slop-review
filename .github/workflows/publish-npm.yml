@@ -57,12 +57,12 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Upgrade npm to >= 11.5.1 (required for Trusted Publishing)
+      - name: Pin npm 11 (>= 11.5.1 for Trusted Publishing; npm 12 needs a newer Node)
         run: |
-          npm install -g npm@latest
+          npm install -g npm@11
           npm --version
 
       - name: Resolve tag and package version
