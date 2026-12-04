@@ -97,16 +97,21 @@ function buildReviewFileId(path, hasWorkingTreeFile, gitDiff, lastCommit) {
   ].join("::");
 }
 
+// Parses `git log --name-status --format=%x00%H%x09%h%x09%s`: each NUL starts a
+// commit whose first line is "<sha>\t<short-sha>\t<subject>", followed by its
+// name-status lines.
 function parseCommitLog(output) {
-  return output
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [sha = "", shortSha = "", ...subjectParts] = line.split("\t");
-      return { sha, shortSha, subject: subjectParts.join("\t") };
-    })
-    .filter((commit) => commit.sha.length > 0);
+  const commits = [];
+  const commitChanges = new Map();
+  for (const block of output.split("\0").slice(1)) {
+    const newline = block.indexOf("\n");
+    const header = newline === -1 ? block : block.slice(0, newline);
+    const [sha = "", shortSha = "", ...subjectParts] = header.split("\t");
+    if (sha.length === 0) continue;
+    commits.push({ sha, shortSha, subject: subjectParts.join("\t") });
+    commitChanges.set(sha, newline === -1 ? [] : parseNameStatus(block.slice(newline + 1)));
+  }
+  return { commits, commitChanges };
 }
 
 function createReviewFile(seed) {
@@ -287,14 +292,16 @@ export function createGitOps(deps = {}) {
     const lastCommitOutput = repositoryHasHead
       ? await runGitAllowFailure(repoRoot, ["diff-tree", "--root", "--find-renames", "-M", "--name-status", "--no-commit-id", "-r", "HEAD"])
       : "";
-    const commits = repositoryHasHead
-      ? parseCommitLog(await runGitAllowFailure(repoRoot, ["log", "--max-count=50", "--format=%H%x09%h%x09%s"]))
-      : [];
-    const commitChanges = new Map();
-    for (const commit of commits) {
-      const output = await runGitAllowFailure(repoRoot, ["diff-tree", "--root", "--find-renames", "-M", "--name-status", "--no-commit-id", "-r", commit.sha]);
-      commitChanges.set(commit.sha, parseNameStatus(output)
-        .filter((change) => isReviewableFilePath(change.newPath ?? change.oldPath ?? "")));
+    // One `git log` for all recent commits and their changes. Merges are diffed
+    // against their first parent, matching the `<sha>^` used to load contents.
+    const { commits, commitChanges } = parseCommitLog(repositoryHasHead
+      ? await runGitAllowFailure(repoRoot, [
+        "log", "--max-count=50", "--root", "--find-renames", "--diff-merges=first-parent",
+        "--name-status", "--format=%x00%H%x09%h%x09%s",
+      ])
+      : "");
+    for (const [sha, changes] of commitChanges) {
+      commitChanges.set(sha, changes.filter((change) => isReviewableFilePath(change.newPath ?? change.oldPath ?? "")));
     }
 
     const worktreeChanges = mergeChangedPaths(parseNameStatus(trackedDiffOutput), parseUntrackedPaths(untrackedOutput))

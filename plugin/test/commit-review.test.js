@@ -60,6 +60,31 @@ test("indexes recent commits and loads the selected commit contents", async () =
   }
 });
 
+test("diffs merge commits against their first parent", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "slop-review-test-"));
+
+  try {
+    runGit({ cwd, args: ["init", "-b", "main"] });
+    runGit({ cwd, args: ["config", "user.name", "Slop Review Test"] });
+    runGit({ cwd, args: ["config", "user.email", "slop-review@example.com"] });
+
+    await commitFile({ cwd, path: "base.txt", content: "base\n", message: "Add base" });
+    runGit({ cwd, args: ["checkout", "-b", "feature"] });
+    await commitFile({ cwd, path: "feature.txt", content: "feature\n", message: "Add feature" });
+    runGit({ cwd, args: ["checkout", "main"] });
+    await commitFile({ cwd, path: "main.txt", content: "main\n", message: "Add main" });
+    runGit({ cwd, args: ["merge", "--no-ff", "-m", "Merge feature", "feature"] });
+    const mergeSha = runGit({ cwd, args: ["rev-parse", "HEAD"] });
+
+    const { commits, files } = await getReviewWindowData(cwd);
+
+    assert.equal(commits[0].sha, mergeSha);
+    assert.deepEqual(files.filter((file) => file.commitComparisons[mergeSha]).map((file) => file.path), ["feature.txt"]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("identifies selected commits in composed feedback", () => {
   const sha = "1234567890abcdef1234567890abcdef12345678";
   const file = {
