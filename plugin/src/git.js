@@ -97,6 +97,23 @@ function buildReviewFileId(path, hasWorkingTreeFile, gitDiff, lastCommit) {
   ].join("::");
 }
 
+// Parses `git log --name-status --format=%x00%H%x09%h%x09%s`: each NUL starts a
+// commit whose first line is "<sha>\t<short-sha>\t<subject>", followed by its
+// name-status lines.
+function parseCommitLog(output) {
+  const commits = [];
+  const commitChanges = new Map();
+  for (const block of output.split("\0").slice(1)) {
+    const newline = block.indexOf("\n");
+    const header = newline === -1 ? block : block.slice(0, newline);
+    const [sha = "", shortSha = "", ...subjectParts] = header.split("\t");
+    if (sha.length === 0) continue;
+    commits.push({ sha, shortSha, subject: subjectParts.join("\t") });
+    commitChanges.set(sha, newline === -1 ? [] : parseNameStatus(block.slice(newline + 1)));
+  }
+  return { commits, commitChanges };
+}
+
 function createReviewFile(seed) {
   return {
     id: buildReviewFileId(seed.path, seed.hasWorkingTreeFile, seed.gitDiff, seed.lastCommit),
@@ -107,6 +124,7 @@ function createReviewFile(seed) {
     inLastCommit: seed.inLastCommit,
     gitDiff: seed.gitDiff,
     lastCommit: seed.lastCommit,
+    commitComparisons: seed.commitComparisons,
   };
 }
 
@@ -274,6 +292,17 @@ export function createGitOps(deps = {}) {
     const lastCommitOutput = repositoryHasHead
       ? await runGitAllowFailure(repoRoot, ["diff-tree", "--root", "--find-renames", "-M", "--name-status", "--no-commit-id", "-r", "HEAD"])
       : "";
+    // One `git log` for all recent commits and their changes. Merges are diffed
+    // against their first parent, matching the `<sha>^` used to load contents.
+    const { commits, commitChanges } = parseCommitLog(repositoryHasHead
+      ? await runGitAllowFailure(repoRoot, [
+        "log", "--max-count=50", "--root", "--find-renames", "--diff-merges=first-parent",
+        "--name-status", "--format=%x00%H%x09%h%x09%s",
+      ])
+      : "");
+    for (const [sha, changes] of commitChanges) {
+      commitChanges.set(sha, changes.filter((change) => isReviewableFilePath(change.newPath ?? change.oldPath ?? "")));
+    }
 
     const worktreeChanges = mergeChangedPaths(parseNameStatus(trackedDiffOutput), parseUntrackedPaths(untrackedOutput))
       .filter((c) => isReviewableFilePath(c.newPath ?? c.oldPath ?? ""));
@@ -290,6 +319,7 @@ export function createGitOps(deps = {}) {
       seeds.set(path, {
         path, worktreeStatus: null, hasWorkingTreeFile: true,
         inGitDiff: false, inLastCommit: false, gitDiff: null, lastCommit: null,
+        commitComparisons: {},
       });
     }
 
@@ -299,6 +329,7 @@ export function createGitOps(deps = {}) {
         path: key, worktreeStatus: null,
         hasWorkingTreeFile: change.newPath != null,
         inGitDiff: false, inLastCommit: false, gitDiff: null, lastCommit: null,
+        commitComparisons: {},
       }));
       seed.worktreeStatus = change.status;
       seed.hasWorkingTreeFile = change.newPath != null;
@@ -312,20 +343,34 @@ export function createGitOps(deps = {}) {
         path: key, worktreeStatus: null,
         hasWorkingTreeFile: change.newPath != null && currentPaths.includes(change.newPath),
         inGitDiff: false, inLastCommit: false, gitDiff: null, lastCommit: null,
+        commitComparisons: {},
       }));
       seed.inLastCommit = true;
       seed.lastCommit = toComparison(change);
     }
 
+    for (const [commitSha, changes] of commitChanges) {
+      for (const change of changes) {
+        const key = change.newPath ?? change.oldPath ?? toDisplayPath(change);
+        const seed = upsertSeed(seeds, key, () => ({
+          path: key, worktreeStatus: null,
+          hasWorkingTreeFile: change.newPath != null && currentPaths.includes(change.newPath),
+          inGitDiff: false, inLastCommit: false, gitDiff: null, lastCommit: null,
+          commitComparisons: {},
+        }));
+        seed.commitComparisons[commitSha] = toComparison(change);
+      }
+    }
+
     const files = [...seeds.values()].map(createReviewFile).sort(compareReviewFiles);
-    return { repoRoot, files };
+    return { repoRoot, files, commits };
   }
 
   /**
    * @param {string} repoRoot
    * @param {object} file
-   * @param {"git-diff"|"last-commit"|"all-files"} scope
-   * @param {{ gitDiffOriginalRef?: string }} [options]
+   * @param {"git-diff"|"last-commit"|"commit"|"all-files"} scope
+   * @param {{ gitDiffOriginalRef?: string, commitSha?: string }} [options]
    */
   async function loadReviewFileContents(repoRoot, file, scope, options = {}) {
     if (scope === "all-files") {
@@ -333,13 +378,23 @@ export function createGitOps(deps = {}) {
       return { originalContent: content, modifiedContent: content };
     }
 
-    const comparison = scope === "git-diff" ? file.gitDiff : file.lastCommit;
+    const comparison = scope === "git-diff"
+      ? file.gitDiff
+      : scope === "commit" && options.commitSha
+        ? file.commitComparisons[options.commitSha]
+        : file.lastCommit;
     if (comparison == null) return { originalContent: "", modifiedContent: "" };
 
     const originalRevision = scope === "git-diff"
       ? (options.gitDiffOriginalRef ?? "HEAD")
-      : "HEAD^";
-    const modifiedRevision = scope === "git-diff" ? null : "HEAD";
+      : scope === "commit" && options.commitSha
+        ? `${options.commitSha}^`
+        : "HEAD^";
+    const modifiedRevision = scope === "git-diff"
+      ? null
+      : scope === "commit" && options.commitSha
+        ? options.commitSha
+        : "HEAD";
 
     const originalContent = comparison.oldPath == null
       ? ""
