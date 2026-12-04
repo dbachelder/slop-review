@@ -32,7 +32,7 @@ pi install npm:pi-slop-review
 pi install git:github.com/dbachelder/slop-review
 
 # Or pin to a tag
-pi install git:github.com/dbachelder/slop-review@v0.5.0
+pi install git:github.com/dbachelder/slop-review@v0.7.0
 
 # Or try without installing (single-run)
 pi -e npm:pi-slop-review
